@@ -14,6 +14,16 @@ Run from the research root on either platform — the script auto-detects macOS 
 
 > **Why not `python -m viewer-vidi`?** The dash in the directory name is not a valid Python identifier, and the exFAT drive does not support symlinks, so the standard `-m` approach cannot be used. `run.py` (inside the project) loads the package via `importlib` as a workaround.
 
+### Install on a Linux computer (`vidi` command)
+
+```bash
+bash viewer-vidi/install.sh    # copies the committed state (HEAD) to the computer
+vidi                           # starts the viewer from any terminal
+vidi --version                 # commit and date of the installed copy
+```
+
+`install.sh` copies the files of the last commit (without `tests/`) to `~/.local/opt/viewer-vidi/` and writes the launcher `~/.local/bin/vidi`. The installed copy runs without the drive and does not follow later changes in the repository: run `install.sh` again to update it. It uses the Python of the `viewer_vidi` conda env (another one: `VIDI_PYTHON=/path/to/python bash install.sh`). Uncommitted changes are not installed.
+
 ## Features
 
 ### Formats
