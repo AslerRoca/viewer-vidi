@@ -12,7 +12,7 @@ from PyQt5.QtCore import (
     QSortFilterProxyModel, QDir, QModelIndex,
 )
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTreeView, QSplitter,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTreeView, QSplitter,
     QPushButton, QLineEdit, QFileDialog, QMenu, QMessageBox,
     QFileSystemModel, QAbstractItemView,
 )
@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 from .data_model import SeriesMeta, GroupedSeriesMeta, SeriesType
 from .constants import DATA_ROOT, BADGE_COLORS
 from .dicom_sniff import has_dicm_magic, is_dicom_file, list_dicom_files, maybe_dicom_name
+from .mask_pairs import TABLE_NAME, mask_folder_of, pair_folders, write_table
 from . import drag_state
 
 _NIFTI_EXTS = (".nii.gz", ".nii")
@@ -389,6 +390,7 @@ class StudyTreeWidget(QWidget):
 
     series_selected = pyqtSignal(object)   # SeriesMeta | GroupedSeriesMeta
     root_changed    = pyqtSignal(str)
+    mask_table_created = pyqtSignal(str)   # a mask table the user wants opened as a workspace
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -552,6 +554,8 @@ class StudyTreeWidget(QWidget):
 
         menu     = QMenu(self)
         act_load = menu.addAction("Load")
+        pair     = self._mask_table_dirs(path)
+        act_table = menu.addAction("Create mask table…") if pair else None
         menu.addSeparator()
         act_copy = menu.addAction("Copy to…")
         act_move = menu.addAction("Move to…")
@@ -559,16 +563,86 @@ class StudyTreeWidget(QWidget):
         act_del  = menu.addAction("Delete")
 
         action = menu.exec_(self._tree.viewport().mapToGlobal(pos))
+        if action is None:
+            return
         if action == act_load:
             meta = _make_series_meta(path)
             if meta:
                 self.series_selected.emit(meta)
+        elif action == act_table:
+            self._op_mask_table(*pair)
         elif action == act_del:
             self._op_delete(path)
         elif action == act_move:
             self._op_move(path)
         elif action == act_copy:
             self._op_copy(path)
+
+    # ── Mask table for two folders ─────────────────────────────────────────
+
+    def _mask_table_dirs(self, clicked: str) -> "tuple[str, str] | None":
+        """The two selected folders, when exactly two folders are selected
+        and the right-click was on one of them — else None."""
+        sel = [self._path_from_proxy(i) for i in self._tree.selectionModel().selectedRows(0)]
+        if len(sel) == 2 and clicked in sel and all(os.path.isdir(p) for p in sel):
+            return sel[0], sel[1]
+        return None
+
+    def _op_mask_table(self, a: str, b: str) -> None:
+        """Pair the images of one folder with the masks of the other by file
+        name and write the pairs as a table (mask_pairs.py) the Workspace
+        opens as a list."""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            mask_dir = mask_folder_of(a, b)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if mask_dir is None:                    # both hold masks, or neither: ask
+            box = QMessageBox(self)
+            box.setWindowTitle("Create mask table")
+            box.setText("Which of the two folders holds the masks?\n"
+                        "(The other one is taken for the images.)")
+            btn_a = box.addButton(os.path.basename(a), QMessageBox.AcceptRole)
+            btn_b = box.addButton(os.path.basename(b), QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec_()
+            if box.clickedButton() not in (btn_a, btn_b):
+                return
+            mask_dir = a if box.clickedButton() is btn_a else b
+        image_dir = b if mask_dir == a else a
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            pairing = pair_folders(image_dir, mask_dir)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not pairing.n_pairs:
+            QMessageBox.information(
+                self, "Create mask table",
+                f"No image in\n{image_dir}\nhas a mask in\n{mask_dir}\nby its file name — "
+                f"no table written.\n\nFound: {pairing.summary()}.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save mask table", os.path.join(mask_dir, TABLE_NAME), "CSV table (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        try:
+            write_table(path, pairing)
+        except OSError as exc:
+            QMessageBox.critical(self, "Mask table not written", str(exc))
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Mask table written")
+        box.setText(f"{path}\n\n{pairing.summary()}.\n\n"
+                    "Open it in the Workspace (Open list…, or drag the table onto that button) "
+                    "to step through the images with their masks.")
+        open_btn = box.addButton("Open in Workspace", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Close)
+        box.exec_()
+        if box.clickedButton() is open_btn:
+            self.mask_table_created.emit(path)
 
     def _op_delete(self, path: str) -> None:
         reply = QMessageBox.question(

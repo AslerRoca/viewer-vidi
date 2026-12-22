@@ -11,9 +11,9 @@ from __future__ import annotations
 import os
 from datetime import datetime
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QMimeData, pyqtSignal
 from PyQt5.QtWidgets import (
-    QApplication, QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QAbstractItemView, QApplication, QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QGroupBox, QPushButton, QLabel, QListWidget, QSpinBox, QCheckBox, QLineEdit,
     QFileDialog, QMessageBox, QInputDialog, QButtonGroup, QMenu,
 )
@@ -27,7 +27,7 @@ from .data_model import SeriesType
 from .tree_panel import _make_series_meta
 from .workspace import (
     DEFAULT_OUT_DIR, FILES_SEP, LIST_EXTS, STATUS_DELETED, STATUS_SAVED, Workspace,
-    build_workspace, manifest_source, parse_list_file, probe_workspace,
+    build_workspace, manifest_source, parse_list_rows, probe_workspace,
     read_manifest, remove_manifest_row, scan_images, write_manifest_row,
 )
 
@@ -72,6 +72,38 @@ class _ListDropButton(QPushButton):
             self.list_dropped.emit(path)
 
 
+class _ItemList(QListWidget):
+    """The job list. A row can be dragged onto an image panel: the item's
+    image loads there, with its mask when the list names one — so several
+    cases can be looked at side by side. *pair_of*: row → (image path, mask
+    path) or None."""
+
+    def __init__(self, pair_of):
+        super().__init__()
+        self._pair_of = pair_of
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragOnly)
+        self.setDefaultDropAction(Qt.CopyAction)
+
+    def mimeTypes(self):
+        return [drag_state.MIME_TYPE]
+
+    def mimeData(self, items):
+        pair = self._pair_of(self.row(items[0])) if items else None
+        meta = _make_series_meta(pair[0]) if pair else None
+        if meta is None:
+            return None             # an item that cannot be opened is not dragged
+        drag_state.set_payload(meta)
+        mime = QMimeData()
+        mime.setData(drag_state.MIME_TYPE, b"1")
+        mime.setData(drag_state.ITEM_MIME_TYPE, pair[1].encode("utf-8"))
+        return mime
+
+    def startDrag(self, _supported_actions) -> None:
+        super().startDrag(Qt.CopyAction)    # a copy: the row stays in the list
+        drag_state.clear_payload()          # no-op after a drop; cleans up a cancelled drag
+
+
 class AnnotationDock(QDockWidget):
     """Right-hand dock: Workspace (items + navigation), Tools, Export."""
 
@@ -114,6 +146,8 @@ class AnnotationDock(QDockWidget):
         self._open_list_btn.setToolTip(
             "List mode: a .txt/.lst/.csv/.tsv file with one image path per line\n"
             "(absolute, or relative to the list). Its directory becomes the workspace.\n"
+            "A CSV with a 'mask' column also shows that mask over each image\n"
+            "(a mask table: select two folders in the study list, right-click).\n"
             "A list can also be dragged onto this button from the study list.")
         self._open_list_btn.clicked.connect(self._open_list)
         # Queued: a list without images is answered with a dialog, which must
@@ -128,8 +162,10 @@ class AnnotationDock(QDockWidget):
         self._ws_lbl.setWordWrap(True)
         g.addWidget(self._ws_lbl)
 
-        self._list = QListWidget()
-        self._list.setToolTip("Double-click an item to load it into the active panel\n"
+        self._list = _ItemList(self._dragged_pair)
+        self._list.setToolTip("Double-click an item to load it into the active panel.\n"
+                              "Drag an item onto any panel to show it there (with its mask, when\n"
+                              "the list names one) — several cases side by side.\n"
                               "○ pending · ✓ saved · ⚠ saved without a rectangle or mask · "
                               "⊘ deleted · ✗ could not be loaded")
         self._list.itemDoubleClicked.connect(
@@ -415,8 +451,7 @@ class AnnotationDock(QDockWidget):
             if not ok:
                 return
             lf = lists[names.index(name)]
-        self._set_workspace(build_workspace(root, "list", parse_list_file(lf),
-                                            out_name, list_file=lf))
+        self._set_workspace(self._list_workspace(root, lf, parse_list_rows(lf), out_name))
 
     def _open_list(self) -> None:
         f, _ = QFileDialog.getOpenFileName(
@@ -426,12 +461,20 @@ class AnnotationDock(QDockWidget):
             self._open_list_file(f)
 
     def _open_list_file(self, f: str) -> None:
-        paths = parse_list_file(f)
-        if not any(os.path.isfile(p) for p in paths):
+        rows = parse_list_rows(f)
+        if not any(os.path.isfile(p) for p, _mask in rows):
             QMessageBox.warning(self, "Empty list", f"No existing image paths found in\n{f}")
             return
-        self._set_workspace(build_workspace(os.path.dirname(os.path.abspath(f)), "list",
-                                            paths, self._out_name(), list_file=f))
+        self._set_workspace(self._list_workspace(os.path.dirname(os.path.abspath(f)), f,
+                                                 rows, self._out_name()))
+
+    open_list_file = _open_list_file        # MainWindow: a mask table that was just written
+
+    @staticmethod
+    def _list_workspace(root: str, list_file: str, rows, out_name: str) -> Workspace:
+        """List mode; a row's mask (list with a mask column) goes with its image."""
+        return build_workspace(root, "list", [p for p, _mask in rows], out_name,
+                               list_file=list_file, masks=dict(rows))
 
     def _set_workspace(self, ws: Workspace) -> None:
         self._ws = ws
@@ -444,6 +487,8 @@ class AnnotationDock(QDockWidget):
                else "image directory")
         txt = (f"{ws.root}\n{ws.mode.upper()} mode · {src} · "
                f"{len(ws.items)} items, {ws.n_done} done")
+        if ws.n_masks:
+            txt += f" · {ws.n_masks} with a mask"
         if ws.missing:
             txt += f" · {len(ws.missing)} listed path(s) not found"
         if ws.manifest_warning:
@@ -482,6 +527,13 @@ class AnnotationDock(QDockWidget):
 
     # ── Navigation ─────────────────────────────────────────────────────────
 
+    def _dragged_pair(self, row: int):
+        """(image path, mask path) of a list row that is being dragged to a panel."""
+        ws = self._ws
+        if ws is None or not (0 <= row < len(ws.items)):
+            return None
+        return ws.items[row].path, ws.items[row].mask
+
     def _load_index(self, i: int) -> None:
         ws = self._ws
         if ws is None or not (0 <= i < len(ws.items)):
@@ -499,7 +551,7 @@ class AnnotationDock(QDockWidget):
         item.error = ""
         self._refresh_item(i)
         cell = self._quad.active_cell()
-        cell.load_meta(meta)          # resets the canvas mode → re-apply the tool
+        cell.load_meta(meta, mask=item.mask)   # resets the canvas mode → re-apply the tool
         self._restore_cell = cell
         self._apply_tool(cell)
         self._update_nav()

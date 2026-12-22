@@ -8,7 +8,10 @@ items come from:
   image mode — the directory holds the images themselves; every DICOM, NIfTI
                or raster file below it (recursively) is one item
   list mode  — a text/CSV file lists the image paths, one per line (absolute,
-               or relative to the list file); only the list is needed to start
+               or relative to the list file); only the list is needed to start.
+               A CSV with a column headed `mask` next to the image column
+               also names the mask to show over each image (mask_pairs.py
+               writes such a table for two folders)
 
 Outputs land in <workspace>/<out_dir_name>/<format>/ and every saved item is
 recorded in <workspace>/<out_dir_name>/manifest.csv, which is also how a
@@ -46,6 +49,8 @@ MAX_STEM_LEN    = 96                  # longer stems are shortened with a hash t
 
 # Column names that mark a header row in a list file (case-insensitive).
 _PATH_HEADERS = ("path", "file", "filename", "filepath", "image", "img", "dicom")
+# Column names of the mask that is shown over the image of the same row.
+_MASK_HEADERS = ("mask", "segmentation", "seg", "label", "labels")
 
 
 @dataclass
@@ -56,6 +61,7 @@ class Item:
     empty: bool = False      # saved with neither a rectangle nor a mask (see row_is_empty)
     deleted: bool = False    # marked as a wrong picture (the file itself is kept)
     error: str = ""          # set when the viewer could not open the file
+    mask: str = ""           # mask file shown over the image (list with a `mask` column)
 
 
 @dataclass
@@ -91,6 +97,10 @@ class Workspace:
     @property
     def n_pending(self) -> int:
         return sum(1 for it in self.items if not it.done and not it.deleted)
+
+    @property
+    def n_masks(self) -> int:
+        return sum(1 for it in self.items if it.mask)
 
 
 # ── File classification ──────────────────────────────────────────────────────
@@ -180,6 +190,14 @@ def parse_list_file(path: str) -> list[str]:
     Entries are returned whether or not the file exists — the caller decides.
     Never raises on odd content (NUL bytes, huge fields, bad encodings).
     """
+    return [image for image, _mask in parse_list_rows(path)]
+
+
+def parse_list_rows(path: str) -> list[tuple[str, str]]:
+    """(image path, mask path) per entry of a list — parse_list_file plus the
+    mask named in the same row. The mask is '' unless the list is a CSV/TSV
+    whose header has a column called mask / segmentation / seg / label(s)
+    and the row fills it. Rows without an image path are skipped."""
     ext = os.path.splitext(path)[1].lower()
     delim = {".csv": ",", ".tsv": "\t"}.get(ext)
     base = os.path.dirname(os.path.abspath(path))
@@ -206,21 +224,27 @@ def parse_list_file(path: str) -> list[str]:
     if not rows:
         return []
 
-    col = 0
+    col, mask_col = 0, None
     first = [c.strip().lower() for c in rows[0]]
     header_idx = next((i for i, c in enumerate(first) if c in _PATH_HEADERS), None)
     if header_idx is not None:
+        mask_col = next((i for i, c in enumerate(first)
+                         if c in _MASK_HEADERS and i != header_idx), None)
         col, rows = header_idx, rows[1:]
     elif delim and len(rows) > 1 and _looks_like_header(rows[0][0].strip(), base):
         rows = rows[1:]
 
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     for r in rows:
         if col >= len(r):
             continue
         cell = r[col].strip().strip('"').strip("'")
-        if cell:
-            out.append(_resolve(cell, base))
+        if not cell:
+            continue
+        mask = ""
+        if mask_col is not None and mask_col < len(r):
+            mask = r[mask_col].strip().strip('"').strip("'")
+        out.append((_resolve(cell, base), _resolve(mask, base) if mask else ""))
     return out
 
 
@@ -277,9 +301,11 @@ def probe_workspace(root: str, out_dir_name: str = DEFAULT_OUT_DIR
 
 def build_workspace(root: str, mode: str, paths: list[str],
                     out_dir_name: str = DEFAULT_OUT_DIR,
-                    list_file: str | None = None) -> Workspace:
+                    list_file: str | None = None,
+                    masks: dict[str, str] | None = None) -> Workspace:
     """Assemble a Workspace: absolute, de-duplicated paths, stems that stay
-    stable for items already in the manifest, done flags matched by source."""
+    stable for items already in the manifest, done flags matched by source.
+    *masks* maps an image path to the mask shown over it (parse_list_rows)."""
     root = os.path.abspath(root)
     ws = Workspace(root=root, mode=mode, out_dir_name=out_dir_name or DEFAULT_OUT_DIR,
                    list_file=list_file)
@@ -309,12 +335,13 @@ def build_workspace(root: str, mode: str, paths: list[str],
         if row is not None and row.get("stem"):
             reserved[p] = row["stem"]
     stems = unique_stems(existing, root, reserved)
+    mask_of = {os.path.abspath(k): v for k, v in (masks or {}).items() if v}
     ws.items = []
     for p, s in zip(existing, stems):
         row = rows.get(s) if (p in reserved or (s in rows and not rows[s].get("source"))) else None
         deleted = bool(row) and row.get("status", "") == STATUS_DELETED
         ws.items.append(Item(path=p, stem=s, done=bool(row) and not deleted, deleted=deleted,
-                             empty=row_is_empty(row)))
+                             empty=row_is_empty(row), mask=mask_of.get(p, "")))
     return ws
 
 

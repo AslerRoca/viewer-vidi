@@ -1,5 +1,42 @@
 # TODO — viewer-vidi
 
+## Masks over an image (branch `wip/seg-overlay`, 2026-12-22)
+
+Done — code, tests (`tests/segments/test_segments.py`, 107) and README: a mask file dropped on a
+shown image is put over it (told from an image by its content; Shift reverses the guess);
+`.seg.nrrd`, label NIfTI and label pictures are read, overlapping labels kept apart; Segments
+dock (ticks, fill / outline, strength, **M**); right-click on two selected folders writes the
+mask table `vidi_masks.csv`; a workspace list with a `mask` column shows each image with its
+mask; a row of the Workspace list dragged onto any panel shows that case there with its mask
+(several cases side by side — asked on the first test on a real display, 2026-12-22); closing
+one of the two docks that stand side by side leaves the other at its width (seen on that test:
+the remaining dock spread over both places). Checked read-only against the first delivery of the radiologist's segmentations (200
+films): every mask reads at its film's size, the NIfTI twins give the same labels and layers.
+
+Still to do:
+
+- [ ] Each panel keeps its own label ticks, fill / outline and strength. With several cases side
+      by side one may want one choice for all panels (not asked for yet).
+- [ ] **Check on a real display** — tested headless only (made-up film and masks): the colours
+      and the outline width on real films, the drop from the study list with the mouse, the
+      right-click on two selected folders, the place of the Segments dock (beside the Workspace
+      dock from 1800 px screen width, as tabs below that) on both computers.
+- [ ] **Label editing is not part of this round.** Loaded masks are read-only. Painting into a
+      label and saving it back for 3D Slicer needs an active label, undo per label and a
+      `.seg.nrrd` writer — and care not to change a radiologist's work in place.
+- [ ] Masks over volumes and time series (3-D masks, the reformatted planes) — only single 2-D
+      images are covered; a mask with several slices is refused with a message.
+- [ ] The files' `space directions` are not interpreted: a stored (x, y) is taken as (column,
+      row) of the image, which is how 3D Slicer writes a film without patient orientation. A
+      mask written with flipped or rotated axes would show flipped.
+- [ ] Reading a mask and drawing it run on the GUI thread (about 0.02 s for a small film,
+      0.25 s for a large one, each). Move to a worker if stepping through large films feels slow.
+- [ ] Possible additions nobody asked for yet: contact sheets of a whole table for a quick
+      overview (film beside film + outlines, many per page; they would hold film pixels and so
+      belong next to the data, not in a repo); a review mark per item (ok / look again) written
+      to the table; drops from the desktop file manager; DICOM SEG objects; the scores of a
+      table shown next to the labels.
+
 ## Workspace round of 2026-11-25 (requested 2026-11-18 and 2026-11-24)
 
 Done — code, tests (`test_annot.py` 72, `test_mono1.py` 22, `test_list_marks.py` 13) and README:

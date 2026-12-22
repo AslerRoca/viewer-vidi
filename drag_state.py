@@ -15,6 +15,12 @@ MIME_TYPE = "application/x-dicom-series"
 PATHS_MIME_TYPE = "application/x-vidi-paths"
 
 
+# A drag of a workspace item (a row of the Workspace dock's list): the series
+# payload as for any image, and under this type the path of the mask that goes
+# with the image ('' when the list names none).
+ITEM_MIME_TYPE = "application/x-vidi-item"
+
+
 def encode_paths(paths) -> bytes:
     return "\0".join(paths).encode("utf-8")
 

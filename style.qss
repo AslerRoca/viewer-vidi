@@ -461,6 +461,7 @@ QSplitter#quadSplitterV::handle:hover {
 
 /* ─── Annotation workspace dock ───────────────────────────── */
 QPushButton#wsBtn:checked,
+QPushButton#segBtn:checked,
 QPushButton#reportBtn:checked {
     color: #7c8fbd;
     border-color: #7c8fbd;

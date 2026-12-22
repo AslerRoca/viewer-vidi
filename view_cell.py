@@ -1,6 +1,8 @@
 """Single panel cell for the 4-panel quad view."""
 from __future__ import annotations
 
+import os
+
 import numpy as np
 from PyQt5.QtCore import Qt, QTimer, QEvent, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -14,6 +16,9 @@ from .image_canvas import ImageCanvas
 from .loader import LoaderWorker
 from .data_model import SeriesData, SeriesType
 from .constants import DEFAULT_FPS, MAX_FPS
+from .segmentation import (
+    MAX_GUESS_VALUES, MAX_LABELS, MaskError, mask_candidate, mask_kind, read_segmentation,
+)
 from . import drag_state
 
 
@@ -50,6 +55,9 @@ class ViewCell(QWidget):
     double_clicked = pyqtSignal()          # request fullscreen toggle
     load_failed    = pyqtSignal(str)       # loader reported an error for the last request
     load_finished  = pyqtSignal()          # every pixel of a load has arrived and is shown
+    segmentation_changed = pyqtSignal()    # a mask was put over the image or taken off
+    seg_display_changed  = pyqtSignal()    # the masks were switched off / on from the keyboard
+    message        = pyqtSignal(str)       # one line for the status bar
 
     # True when TiltWheelReader delivers tilt from the kernel device instead
     # (Qt's X11 backend loses isolated horizontal detents — see tilt_evdev.py).
@@ -76,6 +84,16 @@ class ViewCell(QWidget):
         self._tc_panel_ref = None   # injected shared embedded panel (set by MainWindow)
         self._requested_meta = None # meta of the last load_meta() — stale signals are dropped
         self._load_error: str = ""
+
+        # Read-only segmentation over the image (segmentation.py). How it is
+        # shown outlives the mask, so the next image of a list keeps the choice.
+        self._seg = None
+        self._seg_names:   list[str]  = []
+        self._seg_visible: list[bool] = []
+        self._seg_on:      bool  = True
+        self._seg_opacity: float = 0.4
+        self._seg_outline: bool  = False
+        self._pending_mask: str  = ""   # mask to put over the image that is still loading
 
         self._loader = LoaderWorker()
         self._loader.headers_ready.connect(self._on_headers_ready)
@@ -248,13 +266,17 @@ class ViewCell(QWidget):
 
     # ── Public API ─────────────────────────────────────────────────────────
 
-    def load_meta(self, meta) -> None:
+    def load_meta(self, meta, mask: str = "") -> None:
+        """Load a series into the panel. *mask*: a mask file that belongs to
+        the image — it is put over it as soon as the image has arrived."""
+        self._pending_mask = mask or ""
         self._stop_playback()
         self._loader.cancel()
         self._sd   = None
         self._vol  = None
         self._loaded_mask = None
         self._cur_z = self._cur_y = self._cur_x = self._cur_t = 0
+        self._set_segmentation(None)    # the mask belonged to the image that is leaving
 
         # Reset interaction modes
         self._roi_btn.blockSignals(True)
@@ -309,6 +331,81 @@ class ViewCell(QWidget):
 
     def is_loading(self) -> bool:
         return self._loader.isRunning()
+
+    # ── Segmentation overlay (read-only) ───────────────────────────────────
+
+    def segmentation(self):
+        """The Segmentation shown over the image, or None."""
+        return self._seg
+
+    def seg_display(self) -> tuple[bool, list[bool], float, bool]:
+        """(masks shown, tick per label, fill opacity, outline only)."""
+        return self._seg_on, list(self._seg_visible), self._seg_opacity, self._seg_outline
+
+    def mask_target(self) -> tuple[int, int] | None:
+        """(rows, columns) of the image a mask can be put over, or None —
+        masks are shown over a single 2-D image only."""
+        px = self._canvas.displayed_pixels()
+        if self._sd is None or px is None or self._sd.series_type != SeriesType.S2D:
+            return None
+        return int(px.shape[0]), int(px.shape[1])
+
+    def attach_mask(self, path: str, force: bool = False) -> str:
+        """Show a mask file over the image. Returns '' or the reason it is
+        not shown. *force*: the user says it is a mask, so a file with many
+        different values is not turned away as an image."""
+        shape = self.mask_target()
+        if shape is None:
+            return "a mask is shown over a single 2-D image — load the image first"
+        try:
+            seg = read_segmentation(path, shape, MAX_LABELS if force else MAX_GUESS_VALUES)
+        except MaskError as exc:
+            return str(exc)
+        self._set_segmentation(seg.flipped(self._sd.flip_acq_rows, self._sd.flip_acq_cols))
+        return ""
+
+    def clear_segmentation(self) -> None:
+        self._set_segmentation(None)
+
+    def set_seg_display(self, on: bool | None = None, visible: list[bool] | None = None,
+                        opacity: float | None = None, outline: bool | None = None) -> None:
+        """Change how the mask is shown (the Segments dock); None = keep."""
+        if on is not None:
+            self._seg_on = bool(on)
+        if visible is not None and len(visible) == len(self._seg_visible):
+            self._seg_visible = [bool(v) for v in visible]
+        if opacity is not None:
+            self._seg_opacity = float(opacity)
+        if outline is not None:
+            self._seg_outline = bool(outline)
+        self._refresh_seg()
+
+    def toggle_segmentation(self) -> None:
+        """Masks off / on (M, a window-wide key of MainWindow) — the quick
+        look at what lies under them."""
+        if self._seg is not None:
+            self._seg_on = not self._seg_on
+            self._refresh_seg()
+            self.seg_display_changed.emit()
+
+    def _set_segmentation(self, seg) -> None:
+        if seg is None and self._seg is None:
+            return
+        self._seg = seg
+        if seg is not None:
+            if seg.names != self._seg_names or len(self._seg_visible) != len(seg):
+                self._seg_visible = [True] * len(seg)     # other labels: all ticked again
+            self._seg_names = list(seg.names)
+        self._refresh_seg()
+        self.segmentation_changed.emit()
+
+    def _refresh_seg(self) -> None:
+        seg = self._seg
+        if seg is None or not self._seg_on:
+            self._canvas.set_seg_overlay(None)
+        else:
+            self._canvas.set_seg_overlay(
+                seg.render(self._seg_visible, self._seg_opacity, self._seg_outline))
 
     def load_error_text(self) -> str:
         """Why the last load failed ('' when it did not)."""
@@ -447,7 +544,19 @@ class ViewCell(QWidget):
             self._render()
 
     def _on_load_complete(self) -> None:
+        self._attach_pending_mask()
         self.load_finished.emit()
+
+    def _attach_pending_mask(self) -> None:
+        """The image a mask was announced for (load_meta) has arrived."""
+        path = self._pending_mask
+        if (not path or self._sd is None or self._canvas.displayed_pixels() is None
+                or not self._same_request(self._sd.meta, self._requested_meta)):
+            return      # none announced, or the signal of a load that another one has overtaken
+        self._pending_mask = ""
+        err = self.attach_mask(path)
+        if err:
+            self.message.emit(f"{os.path.basename(path)} is not shown as a mask — {err}.")
 
     def _on_load_error(self, msg: str) -> None:
         self._load_error = msg or "unknown error"
@@ -911,7 +1020,8 @@ class ViewCell(QWidget):
     # ── Drag and drop ──────────────────────────────────────────────────────
 
     def dragEnterEvent(self, event) -> None:
-        if event.mimeData().hasFormat(drag_state.MIME_TYPE):
+        mime = event.mimeData()
+        if mime.hasFormat(drag_state.MIME_TYPE) or self._dragged_mask_file(mime):
             event.acceptProposedAction()
         else:
             event.ignore()
@@ -922,10 +1032,63 @@ class ViewCell(QWidget):
     def dropEvent(self, event) -> None:
         meta = drag_state.get_payload()
         drag_state.clear_payload()
-        if meta is not None:
+        event.acceptProposedAction()
+        mime = event.mimeData()
+        if meta is not None and mime.hasFormat(drag_state.ITEM_MIME_TYPE):
+            # A row of the Workspace list: its image, with the mask the list names for it.
+            mask = bytes(mime.data(drag_state.ITEM_MIME_TYPE)).decode("utf-8", "replace")
+            self.load_meta(meta, mask=mask)
+            self.activated.emit()
+            return
+        path = self._dragged_mask_file(mime)
+        shift = bool(event.keyboardModifiers() & Qt.ShiftModifier)
+        if path and self._drop_mask(path, shift, loadable=meta is not None):
+            self.activated.emit()
+        elif meta is not None:
             self.load_meta(meta)
             self.activated.emit()
-        event.acceptProposedAction()
+
+    @staticmethod
+    def _dragged_mask_file(mime) -> str:
+        """The file of a drag from the study list when it is one file in a
+        format a mask can have (.nrrd, NIfTI, PNG / BMP / TIFF), else ''."""
+        paths = drag_state.decode_paths(mime)
+        if len(paths) == 1 and mask_kind(paths[0]) and os.path.isfile(paths[0]):
+            return paths[0]
+        return ""
+
+    def _drop_mask(self, path: str, shift: bool, loadable: bool) -> bool:
+        """A file that may be a mask was dropped on the panel. True: it was
+        dealt with here; False: open it as an image, as any other drop.
+
+        The file is taken for a mask when the panel shows a 2-D image and
+        the file's header fits a mask of that image (mask_candidate). Shift
+        reverses that guess. *loadable*: the viewer could open the file as
+        an image (a .nrrd it cannot)."""
+        name = os.path.basename(path)
+        shape = self.mask_target()
+        if shape is None:
+            if loadable:
+                return False
+            self.message.emit(f"{name} is a mask — load its image into the panel first, "
+                              "then drop the mask on it.")
+            return True
+        candidate = mask_candidate(path, shape)
+        as_mask = (candidate != shift) or not loadable
+        if not as_mask:
+            return False
+        was_on, self._seg_on = self._seg_on, True       # a dropped mask is meant to be seen
+        err = self.attach_mask(path, force=shift)
+        if not err:
+            seg = self._seg
+            self.message.emit(f"Mask {name}: {sum(seg.present())} of {len(seg)} label(s) marked. "
+                              "M switches the masks off and on.")
+            return True
+        self._seg_on = was_on
+        if loadable and not shift:
+            return False        # it had the look of a mask but holds an image: open it as one
+        self.message.emit(f"{name} is not shown as a mask — {err}.")
+        return True
 
     # ── Mouse events ───────────────────────────────────────────────────────
 

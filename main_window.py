@@ -1,7 +1,7 @@
 """Main application window."""
 from __future__ import annotations
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QEvent, QTimer
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QSplitter, QWidget, QHBoxLayout, QVBoxLayout,
@@ -16,10 +16,14 @@ from .tilt_evdev import TiltWheelReader
 from .tree_panel import StudyTreeWidget
 from .quad_view import QuadView
 from .report_panel import ReportPanel
+from .segments_dock import SegmentsDock
 from .view_cell import ViewCell
 
 # Reports open over the right two image panels and this much of the left two.
 _REPORT_EXTRA = 220
+# From this screen width on the Segments dock stands beside the Workspace dock;
+# on a narrower screen the two share one place as tabs.
+_SIDE_BY_SIDE_MIN = 1800
 
 
 class MainWindow(QMainWindow):
@@ -85,6 +89,14 @@ class MainWindow(QMainWindow):
         self._ws_btn.setToolTip("Annotation workspace: segment masks / crop ROIs over a "
                                 "directory or list of images and export them (Ctrl+Shift+W)")
 
+        self._seg_btn = QPushButton("Segments")
+        self._seg_btn.setObjectName("segBtn")
+        self._seg_btn.setCheckable(True)
+        self._seg_btn.setToolTip("Labels of the mask shown over the active panel: which to draw, "
+                                 "filled or outlined (Ctrl+Shift+M).\nA mask gets onto a panel by "
+                                 "dropping its file on the image, or from a Workspace list "
+                                 "with a mask column.")
+
         self._report_btn = QPushButton("Reports")
         self._report_btn.setObjectName("reportBtn")
         self._report_btn.setCheckable(True)
@@ -107,6 +119,7 @@ class MainWindow(QMainWindow):
         tb_lay.addWidget(self._ww_spin)
         tb_lay.addWidget(reset_btn)
         tb_lay.addWidget(self._ws_btn)
+        tb_lay.addWidget(self._seg_btn)
         tb_lay.addWidget(self._report_btn)
         tb_lay.addStretch(1)
         tb_lay.addWidget(self._type_badge)
@@ -170,28 +183,63 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, self._dock)
         self._dock.hide()
 
+        # ── Segments dock: labels of the mask on the active panel ──────────
+        # Not under the Workspace dock: the label list is the legend of the
+        # colours and needs its full height, as the item list does. Beside it
+        # where the screen has the width, else as a tab of the same place.
+        self._seg_dock = SegmentsDock(self._quad, self)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._seg_dock)
+        screen = QApplication.primaryScreen()
+        if screen is not None and screen.availableGeometry().width() >= _SIDE_BY_SIDE_MIN:
+            self.splitDockWidget(self._seg_dock, self._dock, Qt.Horizontal)
+        else:
+            self.tabifyDockWidget(self._dock, self._seg_dock)
+        self._seg_dock.hide()
+        # Widths of the two docks while they stand side by side: closing one
+        # gives its width back to the images (see _on_dock_toggled).
+        self._dock_widths: dict = {}
+        for dock in (self._dock, self._seg_dock):
+            dock.installEventFilter(self)       # its own close button
+
     def _connect_signals(self) -> None:
         QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(self._toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+I"), self).activated.connect(self._invert_btn.toggle)
         # Dock shortcuts are application-wide so they keep working when the
         # dock floats; each handler no-ops while the dock is hidden.
         for keys, slot in (("Ctrl+Shift+W", self._ws_btn.toggle),
+                           ("Ctrl+Shift+M", self._seg_btn.toggle),
                            ("Ctrl+Shift+R", self._report_btn.toggle),
                            ("Ctrl+S", self._dock.save_and_next),
                            ("Ctrl+Z", self._dock.undo),
+                           (Qt.Key_M, lambda: self._quad.active_cell().toggle_segmentation()),
                            (Qt.Key_Delete, self._dock.toggle_delete),
                            (Qt.Key_Backspace, self._dock.toggle_delete)):   # Mac "delete"
             sc = QShortcut(QKeySequence(keys), self)
             sc.setContext(Qt.ApplicationShortcut)
             sc.activated.connect(slot)
 
-        # Workspace dock ↔ toolbar button, tools follow the active panel
-        self._ws_btn.toggled.connect(self._dock.setVisible)
-        self._dock.visibilityChanged.connect(self._on_dock_visibility)
+        # Workspace dock ↔ toolbar button, tools follow the active panel. The
+        # button follows the dock's own show / close switch, not visibilityChanged:
+        # that one also reports a dock that is merely the tab behind another.
+        self._ws_btn.toggled.connect(lambda on: self._show_dock(self._dock, on))
+        self._dock.toggleViewAction().toggled.connect(self._on_dock_visibility)
+        self._dock.toggleViewAction().toggled.connect(
+            lambda on: self._on_dock_toggled(self._dock, on))
         self._tree.root_changed.connect(self._dock.set_start_dir)
         self._quad.active_cell_changed.connect(self._dock.on_active_cell_changed)
         # A saved item leaves the panel not inverted, also for the item that follows.
         self._dock.item_saved.connect(lambda: self._invert_btn.setChecked(False))
+
+        # Segments dock ↔ toolbar button; it comes up by itself with the first mask
+        self._seg_btn.toggled.connect(lambda on: self._show_dock(self._seg_dock, on))
+        self._seg_dock.toggleViewAction().toggled.connect(self._on_seg_dock_visibility)
+        self._seg_dock.toggleViewAction().toggled.connect(
+            lambda on: self._on_dock_toggled(self._seg_dock, on))
+        self._seg_dock.mask_shown.connect(self._on_first_mask)
+        for cell in self._quad.cells():
+            cell.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
+        # A mask table made in the study list can be opened as a workspace at once
+        self._tree.mask_table_created.connect(self._open_mask_table)
 
         # Reports panel ↔ toolbar button
         self._report_btn.toggled.connect(self._on_report_btn)
@@ -322,6 +370,68 @@ class MainWindow(QMainWindow):
         self._ws_btn.blockSignals(True)
         self._ws_btn.setChecked(visible)
         self._ws_btn.blockSignals(False)
+
+    def _on_first_mask(self) -> None:
+        """The first mask of the session opens the Segments dock. Later ones
+        do not: a dock the user has closed stays closed while they step
+        through a list (the toolbar button brings it back)."""
+        self._seg_dock.mask_shown.disconnect(self._on_first_mask)
+        self._seg_dock.show()
+
+    def _show_dock(self, dock, on: bool) -> None:
+        """Toolbar button → dock. Where the docks share one place as tabs, a
+        dock that is switched on also comes to the front."""
+        if not on:
+            self._note_dock_widths()
+        dock.setVisible(on)
+        if on:
+            dock.raise_()
+
+    # Two docks side by side: Qt keeps the width of their side of the window
+    # when one of them is closed, so the one that is left would spread over
+    # both places. Instead it keeps its own width and the images get the rest;
+    # reopening the other one takes its width back from the images.
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Close and obj in (self._dock, self._seg_dock):
+            self._note_dock_widths()            # closed with the dock's own button
+        return super().eventFilter(obj, event)
+
+    def _docks_side_by_side(self) -> bool:
+        a, b = self._dock, self._seg_dock
+        return (not a.isHidden() and not b.isHidden()
+                and not a.isFloating() and not b.isFloating()
+                and b not in self.tabifiedDockWidgets(a)
+                and self.dockWidgetArea(a) == self.dockWidgetArea(b)
+                and a.geometry().left() != b.geometry().left()
+                and abs(a.geometry().top() - b.geometry().top()) < 10)
+
+    def _note_dock_widths(self) -> None:
+        """One of the two docks is about to be closed: keep both widths."""
+        a, b = self._dock, self._seg_dock
+        if a.isHidden() or b.isHidden():
+            return                  # the other one is closed already: what was kept then holds
+        self._dock_widths = ({a: a.width(), b: b.width()} if self._docks_side_by_side() else {})
+
+    def _on_dock_toggled(self, dock, shown: bool) -> None:
+        other = self._seg_dock if dock is self._dock else self._dock
+        mine, theirs = self._dock_widths.get(dock), self._dock_widths.get(other)
+        if not mine or not theirs or other.isHidden() or other.isFloating():
+            return                              # they were not side by side
+        if shown:       # both back to the widths they had side by side
+            QTimer.singleShot(0, lambda: self.resizeDocks([dock, other], [mine, theirs],
+                                                          Qt.Horizontal))
+        else:
+            QTimer.singleShot(0, lambda: self.resizeDocks([other], [theirs], Qt.Horizontal))
+
+    def _on_seg_dock_visibility(self, visible: bool) -> None:
+        self._seg_btn.blockSignals(True)
+        self._seg_btn.setChecked(visible)
+        self._seg_btn.blockSignals(False)
+
+    def _open_mask_table(self, path: str) -> None:
+        self._ws_btn.setChecked(True)
+        self._dock.open_list_file(path)
 
     def _on_report_btn(self, checked: bool) -> None:
         """Reports take the place of the right two image panels, which come

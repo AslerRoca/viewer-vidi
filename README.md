@@ -32,6 +32,7 @@ vidi --version                 # commit and date of the installed copy
 | DICOM | `.dcm`, extensionless | Full header parsing, RescaleSlope/Intercept, MONOCHROME1 shown like MONOCHROME2 (see *Polarity*), multi-frame; extensionless files (DICOMDIR/CD exports) detected via DICM magic |
 | NIfTI | `.nii`, `.nii.gz` | 2D / 3D / 4D; voxel spacing from header |
 | Raster | `.png` `.jpg` `.jpeg` `.bmp` `.tiff` `.webp` | Grayscale or RGB→grey |
+| Mask | `.seg.nrrd`, label NIfTI, label `.png` `.bmp` `.tiff` | Shown over an image, not on their own — see [Masks over an image](#masks-over-an-image-segmentations) |
 
 ### Workspace
 - **4-panel quad layout** — four independent panels split by a resizable cross
@@ -44,11 +45,12 @@ vidi --version                 # commit and date of the installed copy
 - **Colormap selector** in the toolbar (Gray, Bone, Hot, Viridis, …)
 - **Directory picker** — change the data root without restarting
 
-**Drag and drop from the study list (left sidebar)** — one gesture, three targets:
+**Drag and drop from the study list (left sidebar)** — one gesture, four results:
 
 | Drag | Onto | Result |
 |---|---|---|
 | an image series or image folder (several selected series: a time series) | an image panel | loads into that panel |
+| one mask file (`.seg.nrrd`, label NIfTI, label picture) | a panel that shows its image | the [mask is shown over the image](#masks-over-an-image-segmentations) |
 | one folder or file with reports (`.txt` / `.rtf` / `.csv` / `.tsv`) | the [Reports](#reports-read-text-reports-next-to-the-images) panel | opens as the report source |
 | one list file (`.txt` / `.lst` / `.csv` / `.tsv`) | the **Open list…** button of the [Workspace](#annotation-workspace-segment--crop-roi--export) dock | opens as a list-mode workspace |
 
@@ -114,9 +116,15 @@ directory: it defines the job (which images to annotate) and receives the output
    `.tsv` file with one image path per line (absolute, or relative to the list; CSV/TSV use the
    `path` / `file` / `filename` column, else the first column; `#` lines are comments) is enough
    to start — its directory is the workspace. A directory holding both offers the choice.
+   A CSV / TSV with a `mask` column also shows that mask over each image (see
+   [Masks over an image](#masks-over-an-image-segmentations)).
    A list can also be dragged from the study list (left sidebar) onto the **Open list…**
    button; the button takes one list file at a time and refuses folders and images.
 2. Items load one at a time into the active panel: **Prev** / **Next**, or double-click in the list.
+   A row can also be **dragged from the list onto any panel**: that case is shown there (with
+   its mask, when the list names one), so up to four cases can be looked at side by side. This
+   only shows the case — the current item of the workspace, the one **Prev**, **Next** and
+   **Save** refer to, stays the same.
 3. Draw with the tools (below), then **Save** or **Save & Next** (Ctrl+S). After a save the
    panel's **Invert** is switched off again, so it does not carry over to the next item; the
    files just written keep the inversion they were saved with.
@@ -280,6 +288,91 @@ A second run finds nothing left to do. Rows of volume slices are left alone.
   `<folder>__<name>` stem (case-insensitive, so Mac/Windows volumes are safe); very long stems
   are shortened with a hash tail.
 
+### Masks over an image (segmentations)
+A mask — a segmentation made elsewhere, e.g. in 3D Slicer — is shown over its image in colour.
+Masks are **read-only** here: they are looked at, not edited, and they are in no export. The
+brush mask and the rectangle of the annotation workspace are a separate thing and keep working
+on top.
+
+**One image.** Load the image into a panel, then drag its mask from the study list onto the
+same panel. The viewer tells a mask from an image by what the file holds, not by its name:
+
+| File | Taken for a mask when |
+|---|---|
+| `.seg.nrrd` (3D Slicer segmentation) | always — it names its labels and their colours itself |
+| NIfTI (`.nii`, `.nii.gz`) | it holds whole numbers, one slice, the size of the image in the panel, and at most 64 different values. Either one channel per label (x, y, 1, K) or one picture of label numbers |
+| `.png` / `.bmp` / `.tiff` | a single-channel picture of the image's size with at most 64 different values (the viewer's own `<stem>_mask.png` is one) |
+
+Anything else opens as an image, as before. **Shift** while dropping reverses the guess: a file
+taken for a mask opens as an image (to look at a label file itself), and a file not taken for
+one is put over the image as a mask (labels stored as a float image, more than 64 labels). A
+mask that does not fit the image — another size — is refused with the reason in the status
+bar; the image stays.
+
+A mask is a stack of labels that **may overlap** (lung, a finding inside it, a tube across
+it): every label keeps its own layer, none hides another in the data. NIfTI carries no label
+names; they are taken from a `.seg.nrrd` of the same name in the same folder when there is one
+(`Segmentation-label_X.nii.gz` ↔ `Segmentation_X.seg.nrrd`), else the labels are called
+*Label n*. Masks are shown over a single 2-D image only (a film, a picture) — not over a
+volume or a time series.
+
+**The Segments dock** (toolbar **Segments**, Ctrl+Shift+M; it opens by itself with the first
+mask) belongs to the active panel:
+
+- the mask's file and how many of its labels mark anything in this image;
+- **Show (M)** — masks off / on; the **M** key does the same for the active panel from
+  anywhere in the window (not while typing in a text field), which is the quick way to see
+  what lies under a mask;
+- **Fill** (every label filled with its colour and outlined) or **Outline** (the outlines only
+  — clearest where labels overlap), and a slider for the strength of the fill;
+- the labels, each with its colour and a tick: untick to hide a label; **double-click** a label
+  to see it alone, double-click it again for all; **All** / **None**. A grey label marks
+  nothing in this image. The list is the legend of the colours;
+- the labels under the mouse cursor;
+- **Remove mask** takes the mask off the panel (the file is not touched).
+
+Ticks, fill / outline and strength stay as they are when the next image brings a mask with the
+same labels, so a choice such as "lungs and tubes only" holds while stepping through a list.
+Loading another image into the panel takes the old mask off. Each panel has its own mask.
+
+On a wide screen the Segments dock stands beside the Workspace dock; on a narrower one the two
+share one place as tabs (bottom edge). Like every dock it can be dragged elsewhere by its title.
+Closing one of two docks that stand side by side leaves the other at its width — the images
+get the room — and opening it again brings both back to the widths they had.
+
+**Many images — the mask table.** In the study list select the two folders — the one with the
+images and the one with the masks (Ctrl+click) — and right-click one of them: **Create mask
+table…**. The viewer
+
+1. finds out from the files which of the two folders holds the masks (it asks only when both
+   or neither do);
+2. pairs images and masks by file name: a mask belongs to an image when the image's name
+   (without extension) appears in the mask's name as a whole run of words, or the other way
+   round — `SEG0001.dcm` ↔ `Segmentation_SEG0001.seg.nrrd`. Case and separators do not
+   matter; `SEG001` is not found inside `SEG0010`;
+3. writes the pairs as `vidi_masks.csv` — proposed in the mask folder, any other place can be
+   chosen — and reports the counts.
+
+| Column | Content |
+|---|---|
+| `image` | path of the image, relative to the table (so the table still works when the drive is mounted elsewhere, e.g. on the other computer) |
+| `mask` | path of its mask. Of several formats of one mask the table names the `.seg.nrrd`, then NIfTI, then a picture |
+| `status` | `ok` · `several masks` (more than one mask file of one format — the others are named in `note`; worth a look, one of them may be an older copy) · `no mask` · `no image` |
+| `note` | the other mask files of a `several masks` row |
+
+Nothing is left out silently: an image without a mask and a mask without an image have their
+own rows, so the table is also the check of what is complete. The table is a plain list for
+the [annotation workspace](#annotation-workspace-segment--crop-roi--export): **Open in
+Workspace** in the closing dialog, or later **Open list…** / dragging the table onto that
+button, opens it in list mode, and **Prev** / **Next** step through the images, each with its
+mask over it. To compare cases, drag rows of the list onto the other panels: each panel shows
+its own image and mask, and the Segments dock shows the labels of the panel that is active
+(click a panel). Rows without a mask show the bare image; a mask that cannot be shown is named
+in the status bar. Any CSV / TSV list with a column headed `mask` (or `segmentation`, `seg`,
+`label`, `labels`) next to its image column works the same way — the table need not come from
+the viewer. The folder of the table is the workspace: if anything is saved from it,
+`vidi_output/` is created there.
+
 ### Reports (read text reports next to the images)
 Toolbar **Reports** button (Ctrl+Shift+R) opens the report panel for reading radiology reports.
 It is a reader: nothing is written anywhere, and it is not linked to the loaded images yet.
@@ -350,15 +443,18 @@ viewer_vidi/
 ├── windowing.py          # render_to_rgb, default window (header, VOI LUT range, percentiles), rescale + MONOCHROME1 flip
 ├── colormaps.py          # precomputed uint8 LUT tables
 ├── dicom_info.py         # curated DICOM header reads for the info overlay
-├── image_canvas.py       # ImageCanvas — QPainter renderer, drag W/L, ROI W/L, mask + adjustable crop rectangle
+├── image_canvas.py       # ImageCanvas — QPainter renderer, drag W/L, ROI W/L, mask + adjustable crop rectangle, read-only segmentation layer
 ├── drag_state.py         # what a drag from the study list carries: series payload, dragged paths
-├── view_cell.py          # ViewCell — one panel: canvas + controls + drag-drop
+├── view_cell.py          # ViewCell — one panel: canvas + controls + drag-drop, the mask shown over its image
 ├── quad_view.py          # QuadView — 2×2 grid, fullscreen toggle, active tracking
 ├── tree_panel.py         # StudyTreeWidget — lazy filesystem scan, multi-select drag
 ├── time_course_window.py # ROI time-course panel with plot and point management
 ├── workspace.py          # annotation workspace: image/list mode discovery, manifest
 ├── annotation_export.py  # mask / crop / image writers — PNG, JPEG, NIfTI; kept masks (no Qt)
 ├── annotation_dock.py    # Workspace dock — job list, brush/polygon/rect tools, export
+├── segmentation.py       # masks over an image: recognising, reading (.seg.nrrd, NIfTI, pictures), drawing (no Qt)
+├── mask_pairs.py         # mask table: images of one folder paired with the masks of another by name (no Qt)
+├── segments_dock.py      # Segments dock — labels of the active panel's mask, fill / outline, strength
 ├── rtf_text.py           # RTF → plain text (no Qt)
 ├── reports.py            # report sources: folder / table index, on-demand read, layout rules (no Qt)
 ├── report_panel.py       # Reports panel — source, filterable list, formatted report view
@@ -390,8 +486,19 @@ in the window, drag and drop from the study list). It builds
 its own synthetic fixtures in a temp dir — no report data is stored in the repo:
 `QT_QPA_PLATFORM=offscreen python tests/reports/test_reports.py`.
 
+`tests/segments/test_segments.py` holds the headless checks for masks over images (107 checks:
+reading `.seg.nrrd` — overlapping labels, a segmentation stored cut down to its extent, an
+empty one, the older layout —, label NIfTI and label pictures; what is and is not taken for a
+mask; drawing; the Segments dock; drops on a panel with and without Shift; the mask table for
+two folders; the workspace list with a mask column; the right-click in the study list; rows
+of the Workspace list dragged onto panels; the widths of the two docks when one is closed). It
+builds a made-up film and made-up masks in a temp dir — no image data is stored in the repo:
+`QT_QPA_PLATFORM=offscreen python tests/segments/test_segments.py`.
+
 ## Known Issues
 
 - Multi-select drag requires each series to be loaded (double-clicked) individually first before dragging as a group.
+- Masks are shown over single 2-D images only, and read on the GUI thread (a large film's mask
+  takes about a quarter of a second); see `TODO.md` for what is open.
 - Annotation workspace: the serious findings of the 2026-10-27 stability review are fixed; the
   remaining open items (NIfTI affine orientation, Ctrl+Z focus, GUI-thread export) are in `TODO.md`.

@@ -137,6 +137,11 @@ class ImageCanvas(QWidget):
         self._cursor_pos:    Optional[QPoint] = None   # brush/polygon cursor feedback
         self._image_key = None                          # slice/time/view the mask belongs to
 
+        # Read-only segmentation picture (segmentation.py) drawn over the image
+        # and under the annotation tools: premultiplied RGBA of the image's size.
+        self._seg_rgba:   Optional[np.ndarray] = None
+        self._seg_qimage: Optional[QImage]     = None
+
     # ── Public API ─────────────────────────────────────────────────────────────
 
     def set_image(self, pixels: Optional[np.ndarray], aspect: float = 1.0,
@@ -152,6 +157,9 @@ class ImageCanvas(QWidget):
               or key != self._image_key):
             self._reset_annotations(pixels.shape)
         self._image_key = key
+        if self._seg_rgba is not None and (pixels is None
+                                           or self._seg_rgba.shape[:2] != pixels.shape[:2]):
+            self._seg_rgba = self._seg_qimage = None    # it belonged to another image
         if reset_view:
             self._pan_x = 0
             self._pan_y = 0
@@ -175,6 +183,24 @@ class ImageCanvas(QWidget):
         if on != self._invert:
             self._invert = on
             self._rebuild()
+
+    def set_seg_overlay(self, rgba: Optional[np.ndarray]) -> None:
+        """Show a read-only segmentation picture over the image — (H, W, 4)
+        uint8 RGBA with the colour already multiplied by alpha, the size of
+        the image on screen. None (or a picture of another size) removes it.
+        Window / level, zoom and pan leave it alone; it is in no export."""
+        if (rgba is None or self._pixels is None
+                or rgba.shape[:2] != self._pixels.shape[:2]):
+            self._seg_rgba = self._seg_qimage = None
+        else:
+            self._seg_rgba = np.ascontiguousarray(rgba, dtype=np.uint8)
+            h, w = self._seg_rgba.shape[:2]
+            self._seg_qimage = QImage(self._seg_rgba.data, w, h, w * 4,
+                                      QImage.Format_RGBA8888_Premultiplied)
+        self.update()
+
+    def has_seg_overlay(self) -> bool:
+        return self._seg_qimage is not None
 
     def set_label(self, text: str) -> None:
         self._label = text
@@ -566,6 +592,8 @@ class ImageCanvas(QWidget):
 
         r = self._dest_rect()
         painter.drawImage(r, self._qimage)
+        if self._seg_qimage is not None:
+            painter.drawImage(r, self._seg_qimage)
         self._draw_annotations(painter, r)
 
         # ROI rubber-band (rectangular W/L mode)
